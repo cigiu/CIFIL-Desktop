@@ -1,0 +1,22 @@
+name: Compila CiFil Desktop Windows
+
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - run: pip install -r requirements.txt
+
+      - run: pyinstaller --noconfirm --onefile --windowed --name CiFil-Desktop --add-data "logo.jpg;." app.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CiFil-Desktop-Windows
+          path: dist/CiFil-Desktop.exe
