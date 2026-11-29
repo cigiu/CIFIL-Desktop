@@ -7,6 +7,8 @@ from PIL import Image, ImageTk
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as PDFImage, Table, TableStyle
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib import colors
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.graphics.barcode import code128
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -24,9 +26,16 @@ def parse(raw,courier):
   if 'EXT-COD' in p:
    cod=next((x for x in p[p.index('EXT-COD')+1:p.index('EXT-COD')+4] if re.fullmatch(r'\d+[,.]\d{2}',x)), '')
  return tracking,courier,name,address,cod
+def pdf_barcode(value):
+ value=str(value)
+ barcode=code128.Code128(value,barHeight=24,barWidth=.6,humanReadable=False)
+ if barcode.width>225:
+  barcode=code128.Code128(value,barHeight=24,barWidth=.6*225/barcode.width,humanReadable=False)
+ text=Paragraph(escape(value),ParagraphStyle('Tracking',fontName='Helvetica',fontSize=9,leading=12,splitLongWords=True))
+ return [barcode,Spacer(1,3),text]
 class App:
  def __init__(self,r):
-  self.r=r; r.title('CiFil Desktop 1.1'); r.geometry('1200x760'); self.bag=None
+  self.r=r; r.title('CiFil Desktop 1.2'); r.geometry('1200x760'); self.bag=None
   self.move=tk.StringVar(value='Entrata'); self.courier=tk.StringVar(value='SDA'); self.scan=tk.StringVar(); self.query=tk.StringVar(); self.day=tk.StringVar(value=now()[:10]); self.status=tk.StringVar(); self.count=tk.StringVar()
   head=tk.Frame(r,bg='#172d49'); head.pack(fill='x'); im=Image.open(ASSET); im.thumbnail((210,75)); self.logo=ImageTk.PhotoImage(im); tk.Label(head,image=self.logo,bg='white').pack(side='left',padx=15,pady=8); tk.Label(head,text='ARCHIVIO SPEDIZIONI',fg='white',bg='#172d49',font=('Segoe UI',20,'bold')).pack(side='left')
   bar=ttk.Frame(r,padding=10); bar.pack(fill='x'); ttk.Label(bar,text='Movimento').pack(side='left'); self.mov=ttk.Combobox(bar,textvariable=self.move,values=['Entrata','Uscita','Resi'],state='readonly',width=12); self.mov.pack(side='left',padx=6); self.mov.bind('<<ComboboxSelected>>',lambda e:self.change()); ttk.Combobox(bar,textvariable=self.courier,values=['SDA','Poste Italiane'],state='readonly',width=18).pack(side='left');
@@ -176,10 +185,10 @@ class App:
   else:
    st=getSampleStyleSheet(); story=[PDFImage(str(ASSET),width=130,height=55,kind='proportional'),Paragraph('Distinta spedizioni – CiFil Desktop',st['Title']),Paragraph(f'{now()} | Spedizioni selezionate: {len(rows)}',st['Normal']),Spacer(1,12)]
    for bid,seal,exp,m in bags:
-    n=db.execute('SELECT count(*) FROM parcels WHERE bag=?',(bid,)).fetchone()[0];story.extend([Paragraph(escape(f'BAG {seal} – {m} | Previsti {exp} | Scansionati totali {n} | Mancanti {max(0,exp-n)} | Eccedenza {max(0,n-exp)}'),st['Normal']),code128.Code128(seal,barHeight=30,barWidth=.8,humanReadable=True),Spacer(1,8)])
+    n=db.execute('SELECT count(*) FROM parcels WHERE bag=?',(bid,)).fetchone()[0];story.extend([Paragraph(escape(f'BAG {seal} – {m} | Previsti {exp} | Scansionati totali {n} | Mancanti {max(0,exp-n)} | Eccedenza {max(0,n-exp)}'),st['Normal']),*pdf_barcode(seal),Spacer(1,12)])
    for t,c,m,seal,stamp,name,address,cod in rows:
-    story.append(Table([[code128.Code128(t,barHeight=32,barWidth=.8,humanReadable=True),Paragraph(escape(f'{c} | {m} | {stamp} | BAG {seal}'),st['Normal'])]],colWidths=[260,240],style=[('VALIGN',(0,0),(-1,-1),'MIDDLE'),('LINEBELOW',(0,0),(-1,-1),.3,colors.lightgrey)]))
-   SimpleDocTemplate(f).build(story)
+    story.append(Table([[pdf_barcode(t),Paragraph(escape(f'{c} | {m} | {stamp} | BAG {seal}'),st['Normal'])]],colWidths=[245,260],style=[('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),7),('BOTTOMPADDING',(0,0),(-1,-1),7),('LINEBELOW',(0,0),(-1,-1),.3,colors.lightgrey)]))
+   SimpleDocTemplate(f,pagesize=A4,leftMargin=36,rightMargin=36,topMargin=36,bottomMargin=36).build(story)
   messagebox.showinfo('Esportazione','File salvato')
 if __name__=='__main__':
  r=tk.Tk(); App(r); r.mainloop()
