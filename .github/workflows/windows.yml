@@ -1,6 +1,8 @@
-name: Compila CiFil Desktop Windows
+name: Build CiFil Desktop
 
-on: [push, workflow_dispatch]
+on:
+  push:
+  workflow_dispatch:
 
 jobs:
   build:
@@ -12,9 +14,11 @@ jobs:
         with:
           python-version: '3.12'
 
-      - run: pip install -r requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
 
-      - run: pyinstaller --noconfirm --onefile --windowed --name CiFil-Desktop --add-data "logo.jpg;." app.py
+      - name: Build EXE
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name CiFil-Desktop --collect-all reportlab --add-data "logo.jpg;." app.py
 
       - uses: actions/upload-artifact@v4
         with:
