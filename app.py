@@ -1,6 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
-import sqlite3, os, sys, datetime, re
+import sqlite3, os, sys, datetime, re, socket, threading, queue, secrets, json, ipaddress
+from reportlab.graphics.barcode.qr import QrCodeWidget
 from pathlib import Path
 from PIL import Image, ImageTk
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image as PDFImage, Table, TableStyle
@@ -25,7 +26,7 @@ def parse(raw,courier):
  return tracking,courier,name,address,cod
 class App:
  def __init__(self,r):
-  self.r=r; r.title('CiFil Desktop 1.0'); r.geometry('1200x760'); self.bag=None
+  self.r=r; r.title('CiFil Desktop 1.1'); r.geometry('1200x760'); self.bag=None
   self.move=tk.StringVar(value='Entrata'); self.courier=tk.StringVar(value='SDA'); self.scan=tk.StringVar(); self.query=tk.StringVar(); self.day=tk.StringVar(value=now()[:10]); self.status=tk.StringVar(); self.count=tk.StringVar()
   head=tk.Frame(r,bg='#172d49'); head.pack(fill='x'); im=Image.open(ASSET); im.thumbnail((210,75)); self.logo=ImageTk.PhotoImage(im); tk.Label(head,image=self.logo,bg='white').pack(side='left',padx=15,pady=8); tk.Label(head,text='ARCHIVIO SPEDIZIONI',fg='white',bg='#172d49',font=('Segoe UI',20,'bold')).pack(side='left')
   bar=ttk.Frame(r,padding=10); bar.pack(fill='x'); ttk.Label(bar,text='Movimento').pack(side='left'); self.mov=ttk.Combobox(bar,textvariable=self.move,values=['Entrata','Uscita','Resi'],state='readonly',width=12); self.mov.pack(side='left',padx=6); self.mov.bind('<<ComboboxSelected>>',lambda e:self.change()); ttk.Combobox(bar,textvariable=self.courier,values=['SDA','Poste Italiane'],state='readonly',width=18).pack(side='left');
@@ -36,7 +37,78 @@ class App:
   for c,t,w in zip(cols,['Tracking','Corriere','Movimento','Sigillo','Data e ora','Nome','Indirizzo','COD'],[155,100,85,110,145,120,180,70]): self.tree.heading(c,text=t); self.tree.column(c,width=w)
   foot=ttk.Frame(r,padding=10); foot.pack(fill='x');
   for label,fn in [('PDF selezione / vista',lambda:self.export(False)),('Excel selezione / vista',lambda:self.export(True)),('Elimina selezionati',self.delete),('Backup',self.backup)]: ttk.Button(foot,text=label,command=fn).pack(side='left',padx=4)
-  self.refresh(); self.entry.focus_set()
+  self.pc_queue=queue.Queue(maxsize=32); self.pc_socket=None; self.pc_token=''; self.pc_context=secrets.token_hex(8); self.pc_snapshot=None; self.pc_modal=False
+  ttk.Button(foot,text='Scanner telefono',command=self.pc_pair).pack(side='left',padx=4)
+  self.r.after(100,self.pc_poll); self.refresh(); self.entry.focus_set()
+ def pc_pair(self):
+  if self.pc_socket:
+   self.pc_socket.close(); self.pc_socket=None; self.pc_token=''
+  try:
+   probe=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+   try: probe.connect(('192.0.2.1',80)); ip=probe.getsockname()[0]
+   finally: probe.close()
+   ip=simpledialog.askstring('Scanner telefono','Indirizzo IPv4 del PC (rete privata)',initialvalue=ip)
+   if not ip:return
+   if not ipaddress.IPv4Address(ip).is_private:raise ValueError('Usare una rete privata')
+   server=socket.socket(); server.bind((ip,0)); server.listen(4); server.settimeout(1)
+   self.pc_socket=server; self.pc_token=secrets.token_hex(16); token=self.pc_token
+   threading.Thread(target=self.pc_listen,args=(server,token),daemon=True).start()
+   code=f'CIFILPC|{ip}|{server.getsockname()[1]}|{token}'
+   w=tk.Toplevel(self.r); w.title('Collega CiFil Android'); ttk.Label(w,text='Inquadra il QR da Altro > Scanner PC').pack(padx=12,pady=8)
+   qr=QrCodeWidget(code); qr.qr.make(); modules=qr.qr.modules; scale=6; size=(len(modules)+8)*scale
+   canvas=tk.Canvas(w,width=size,height=size,bg='white',highlightthickness=0); canvas.pack()
+   for y,row in enumerate(modules):
+    for x,dark in enumerate(row):
+     if dark:canvas.create_rectangle((x+4)*scale,(y+4)*scale,(x+5)*scale,(y+5)*scale,fill='black',outline='')
+   e=ttk.Entry(w,width=72); e.insert(0,code); e.pack(padx=10,pady=8); e.configure(state='readonly')
+   def stop():
+    if self.pc_socket is server:self.pc_socket=None; self.pc_token=''; server.close()
+    w.destroy()
+   ttk.Button(w,text='Disconnetti',command=stop).pack(pady=8)
+   w.protocol('WM_DELETE_WINDOW',w.destroy)
+  except Exception as e:messagebox.showerror('Scanner PC',str(e))
+ def pc_listen(self,server,token):
+  while self.pc_socket is server:
+   try:conn,_=server.accept()
+   except socket.timeout:continue
+   except OSError:break
+   with conn:
+    try:
+     conn.settimeout(5); data=conn.makefile('rb').readline(32769)
+     if len(data)>32768:continue
+     req=json.loads(data)
+     if not secrets.compare_digest(str(req.get('token','')),token):continue
+     reply=queue.Queue(1); self.pc_queue.put_nowait((token,req,reply)); result=reply.get(timeout=5)
+     conn.sendall((json.dumps(result,ensure_ascii=False)+'\n').encode())
+    except Exception:pass
+ def pc_state(self):
+  snapshot=(self.bag,self.move.get(),self.courier.get(),now()[:10])
+  if snapshot!=self.pc_snapshot:self.pc_snapshot=snapshot; self.pc_context=secrets.token_hex(8)
+  return dict(context=self.pc_context,summary=self.count.get(),movement=self.move.get(),courier=self.courier.get())
+ def pc_poll(self):
+  try:
+   while True:
+    token,req,reply=self.pc_queue.get_nowait(); result={'status':'error','message':'Sessione scaduta'}
+    try:
+     if token==self.pc_token and token:
+      state=self.pc_state(); op=req.get('op')
+      if op=='state':result=dict(status='ok',message='Collegato',**state)
+      elif req.get('context')!=state['context']:result=dict(status='error',message='BAG o movimento cambiato: riconnetti',**state)
+      elif op=='seal':
+       raw=str(req.get('raw','')).strip(); expected=req.get('expected')
+       if self.bag or not re.fullmatch(r'[A-Za-z0-9._-]{3,80}',raw) or type(expected)!=int or not 0<=expected<=100000:result=dict(status='error',message='Sigillo non valido o BAG già aperto',**state)
+       else:
+        self.bag=db.execute('INSERT INTO bags(seal,movement,expected,created) VALUES(?,?,?,?)',(raw,self.move.get(),expected,now())).lastrowid; db.commit(); self.refresh(); result=dict(status='ok',message='BAG aperto',**self.pc_state())
+      elif op=='scan':
+       raw=str(req.get('raw','')).strip(); t,c,n,a,cod=parse(raw,self.courier.get())
+       if not re.fullmatch(r'[A-Z0-9][A-Z0-9._-]{2,79}',t):result=dict(status='error',message='Codice non valido',**state)
+       elif db.execute('SELECT 1 FROM parcels WHERE tracking=? AND movement=? AND substr(stamp,1,10)=?',(t,self.move.get(),now()[:10])).fetchone():result=dict(status='duplicate',message='DUPLICATO: '+t,**state)
+       else:
+        db.execute('INSERT INTO parcels(tracking,courier,movement,bag,stamp,name,address,cod,raw,note) VALUES(?,?,?,?,?,?,?,?,?,?)',(t,c,self.move.get(),self.bag,now(),n,a,cod,raw,'')); db.commit(); self.refresh(); self.status.set('Telefono: '+t); self.r.bell(); result=dict(status='ok',message='Registrato: '+t,**self.pc_state())
+    except Exception as e:db.rollback(); result={'status':'error','message':str(e)}
+    reply.put_nowait(result)
+  except queue.Empty:pass
+  finally:self.r.after(100,self.pc_poll)
  def change(self):
   if self.bag: self.move.set(db.execute('SELECT movement FROM bags WHERE id=?',(self.bag,)).fetchone()[0]); messagebox.showinfo('BAG','Chiudi o sospendi il BAG prima di cambiare movimento.')
  def free(self): self.bag=None; self.refresh(); self.entry.focus_set()
